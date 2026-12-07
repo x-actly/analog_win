@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -12,6 +13,8 @@
 
 #include "channels.h"
 #include "d3d_renderer.h"
+#include "dvr_recorder.h"
+#include "iq_replay.h"
 #include "log.h"
 #include "radio.h"
 #include "settings.h"
@@ -31,15 +34,6 @@ enum class LinkState {
   Failed,
 };
 
-enum class UiTab {
-  Channel = 0,
-  Spectrum = 1,
-  Signal = 2,
-  Picture = 3,
-  View = 4,
-  Tools = 5,
-};
-
 struct FoundPilot {
   double mhz = 0.0;
   std::string name;
@@ -57,12 +51,12 @@ class App {
   void on_resize(int width, int height);
   void on_usb_device_change();
 
-  // Main-thread per-frame tick (polls status/spectrum, updates renderer)
+  // Main-thread per-frame tick (polls status/spectrum, updates waterfall & wake-lock)
   void tick();
   void render_video(const CanvasRect &video_rect);
   void present();
 
-  // User actions
+  // Tuning & Scan
   void tune_channel(const Channel &ch);
   void tune_mhz(double mhz, const std::optional<Channel> &ch = std::nullopt);
   void tune_band_slot(int ch_1_to_8);
@@ -76,10 +70,31 @@ class App {
   void apply_picture_settings();
   void save_settings();
 
-  // Connection controls
+  // Connection & Adapter controls
   void request_connect();
   void request_disconnect();
   void request_usb3_switch(bool force = false);
+  void select_adapter(int idx);
+  int selected_adapter() const { return _selected_adapter.load(); }
+
+  // DVR MP4 Recording & PNG Screenshots
+  void toggle_dvr();
+  bool is_dvr_recording() const { return _dvr.is_recording(); }
+  double dvr_elapsed_s() const { return _dvr.elapsed_seconds(); }
+  uint64_t dvr_frames() const { return _dvr.frames_written(); }
+  void take_screenshot();
+  void open_recordings_folder();
+  void open_zadig_website();
+  void open_device_manager();
+
+  // Offline .cs16 IQ Replay
+  void open_iq_replay_dialog(HWND owner);
+  void stop_iq_replay();
+  bool is_iq_replaying() const { return _replay.is_playing(); }
+  float iq_replay_progress() const { return _replay.progress(); }
+  std::string iq_replay_summary() const { return _replay.status_summary(); }
+  bool iq_replay_loop() const { return _replay.loop(); }
+  void set_iq_replay_loop(bool on) { _replay.set_loop(on); }
 
   // Tools / Diagnostics
   void set_test_card(bool on);
@@ -95,7 +110,7 @@ class App {
   bool debug_app_gain() const { return _dbg_app_gain; }
   bool debug_dc_allow() const { return _dbg_dc_allow; }
 
-  // Accessors for UI
+  // Accessors
   Settings &settings() { return _settings; }
   const Settings &settings() const { return _settings; }
   D3DRenderer &renderer() { return _renderer; }
@@ -112,11 +127,12 @@ class App {
   bool scan_found_nothing() const { return _no_video_found; }
   bool cpu_behind() const { return _cpu_behind; }
 
-  void show_toast(const std::string &msg, double duration_s = 3.0);
+  void show_toast(const std::string &msg, double duration_s = 3.2);
   std::string current_toast() const;
 
   std::vector<std::string> recent_logs() const;
   std::string log_path() const { return _log_path; }
+  std::string recordings_dir() const;
 
   bool sidebar_open = true;
   bool spectrum_dock_open = false;
@@ -124,7 +140,6 @@ class App {
   bool ui_visible = true;
   bool fullscreen = false;
 
-  // Callback invoked from Main when fullscreen toggles
   std::function<void(bool)> on_fullscreen_toggle;
 
  private:
@@ -135,20 +150,25 @@ class App {
   void on_radio_opened();
   void update_card_label();
   void poll_radio(int64_t now_ms);
+  void update_wake_lock();
+  static std::string timestamp_str();
 
   static App *s_instance;
   static void log_sink_trampoline(kp::LogLevel lvl, const char *line);
 
   Settings _settings;
   D3DRenderer _renderer;
+  DvrRecorder _dvr;
+  IqReplay _replay;
   std::unique_ptr<kp::Radio> _radio;
   KeepingUp _keeping_up;
 
-  // USB / connection state (shared with worker thread)
+  // USB / connection state
   mutable std::mutex _usb_m;
   LinkState _link_state = LinkState::NoAdapter;
   std::string _link_detail;
   std::vector<UsbAdapterInfo> _adapters;
+  std::atomic<int> _selected_adapter{0};
   std::atomic<bool> _worker_stop{false};
   std::atomic<bool> _want_connected{true};
   std::atomic<bool> _rescan_now{true};
@@ -160,7 +180,7 @@ class App {
   int64_t _retry_after_ms = 0;
   int _failures = 0;
 
-  // Polled state (main thread)
+  // Polled state
   RadioStatusData _status;
   SpectrumData _spectrum;
   SpectrumData _full_spectrum;
@@ -174,6 +194,7 @@ class App {
   int64_t _last_banks_moved_ms = 0;
   int64_t _last_banks_seen = -1;
   bool _sweep_wanted = false;
+  bool _wake_locked = false;
 
   // Toast
   std::string _toast;

@@ -15,7 +15,16 @@ set "CMAKE=%VSBT%\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.e
 set "CTEST=%VSBT%\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\ctest.exe"
 set "NINJA=%VSBT%\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe"
 
-"%CMAKE%" -S "%~dp0.." -B "%~dp0..\build" -G Ninja -DCMAKE_MAKE_PROGRAM="%NINJA%" -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_DEFAULT_CMP0141=NEW -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded %*
+if not exist "%~dp0..\third_party\fpvdroid\native\dsp\video.cpp" (
+  powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0setup_deps.ps1"
+  if errorlevel 1 exit /b 1
+)
+if not exist "%~dp0..\third_party\imgui\imgui.cpp" (
+  powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0setup_deps.ps1"
+  if errorlevel 1 exit /b 1
+)
+
+"%CMAKE%" -S "%~dp0.." -B "%~dp0..\build" -G Ninja -DCMAKE_MAKE_PROGRAM="%NINJA%" -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_DEFAULT_CMP0141=NEW "-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=" %*
 if errorlevel 1 exit /b 1
 
 "%CMAKE%" --build "%~dp0..\build"

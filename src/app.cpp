@@ -1,6 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "app.h"
 
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <commdlg.h>
+#include <shellapi.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -31,6 +38,23 @@ App::~App() { shutdown(); }
 
 void App::log_sink_trampoline(kp::LogLevel lvl, const char *line) {
   if (s_instance) s_instance->append_log(lvl, line);
+}
+
+std::string App::timestamp_str() {
+  const auto t_c = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+  std::tm tm_buf{};
+  localtime_s(&tm_buf, &t_c);
+  char stamp[32];
+  std::snprintf(stamp, sizeof(stamp), "%04d%02d%02d-%02d%02d%02d", tm_buf.tm_year + 1900, tm_buf.tm_mon + 1,
+                tm_buf.tm_mday, tm_buf.tm_hour, tm_buf.tm_min, tm_buf.tm_sec);
+  return stamp;
+}
+
+std::string App::recordings_dir() const {
+  auto dir = std::filesystem::path(Settings::config_dir()) / "recordings";
+  std::error_code ec;
+  std::filesystem::create_directories(dir, ec);
+  return dir.string();
 }
 
 void App::init_logging() {
@@ -68,11 +92,18 @@ void App::append_log(kp::LogLevel lvl, const char *line) {
 bool App::init(HWND hwnd, int width, int height) {
   init_logging();
   _settings.load();
+  sidebar_open = _settings.sidebar_open;
+  spectrum_dock_open = _settings.spectrum_dock_open;
 
   if (!_renderer.init(hwnd, width, height)) {
     KP_LOGE("Direct3D 11 initialization failed");
     return false;
   }
+
+  // Forward completed frames to DVR recorder when recording
+  _renderer.set_full_frame_callback([this](const uint8_t *rgbx, int w, int h) {
+    if (_dvr.is_recording()) _dvr.push_frame(rgbx, w, h);
+  });
 
   _radio = std::make_unique<kp::Radio>([this](const kp::Frame &f) { _renderer.post_frame(f); });
   update_card_label();
@@ -85,13 +116,22 @@ bool App::init(HWND hwnd, int width, int height) {
 }
 
 void App::shutdown() {
+  _replay.stop();
+  _dvr.stop();
+  if (_wake_locked) {
+    SetThreadExecutionState(ES_CONTINUOUS);
+    _wake_locked = false;
+  }
   _worker_stop = true;
   if (_usb_worker.joinable()) _usb_worker.join();
   if (_radio) {
     _radio->close();
     _radio.reset();
   }
+  _renderer.set_full_frame_callback(nullptr);
   _renderer.shutdown();
+  _settings.sidebar_open = sidebar_open;
+  _settings.spectrum_dock_open = spectrum_dock_open;
   _settings.save();
   kp::set_log_sink(nullptr);
   s_instance = nullptr;
@@ -109,6 +149,11 @@ void App::on_usb_device_change() {
   _retry_after_ms = 0;
 }
 
+void App::select_adapter(int idx) {
+  _selected_adapter = std::max(0, idx);
+  request_connect();
+}
+
 void App::usb_worker_loop() {
   while (!_worker_stop.load()) {
     do_connect_step();
@@ -122,7 +167,6 @@ void App::usb_worker_loop() {
 void App::do_connect_step() {
   const int64_t now = steady_ms();
 
-  // If radio is open and healthy, just check if user requested disconnect or radio died
   if (_radio && _radio->is_open()) {
     if (!_want_connected.load()) {
       KP_LOGI("usb: closing adapter by user request");
@@ -176,11 +220,16 @@ void App::do_connect_step() {
     return;
   }
 
-  // Pick best adapter (prefer WinUSB-accessible + SuperSpeed)
-  const UsbAdapterInfo *pick = &devs[0];
-  for (const auto &d : devs) {
-    if (d.winusb_ok && d.superspeed) { pick = &d; break; }
-    if (d.winusb_ok && !pick->winusb_ok) pick = &d;
+  const int sel_idx = _selected_adapter.load();
+  const UsbAdapterInfo *pick = nullptr;
+  if (sel_idx >= 0 && sel_idx < static_cast<int>(devs.size())) {
+    pick = &devs[sel_idx];
+  } else {
+    pick = &devs[0];
+    for (const auto &d : devs) {
+      if (d.winusb_ok && d.superspeed) { pick = &d; break; }
+      if (d.winusb_ok && !pick->winusb_ok) pick = &d;
+    }
   }
 
   if (!pick->winusb_ok) {
@@ -192,7 +241,6 @@ void App::do_connect_step() {
     return;
   }
 
-  // If on USB 2, attempt automatic USB 3 mode switch on RTL8812BU
   const bool force_u3 = _want_usb3_force.exchange(false);
   if (!pick->superspeed && (force_u3 || _switch_attempts < 2)) {
     std::string sw_status;
@@ -218,7 +266,6 @@ void App::do_connect_step() {
     }
   }
 
-  // Open the adapter via kp::Radio::open(-1) (auto-selects first adapter on bus)
   {
     std::lock_guard<std::mutex> lk(_usb_m);
     _link_state = (_failures > 0) ? LinkState::Reopening : LinkState::Opening;
@@ -259,6 +306,7 @@ void App::on_radio_opened() {
   _radio->set_blind_spot_repair_debug(_dbg_dc_allow);
 
   if (_renderer.test_card_on()) _renderer.set_test_card(false);
+  if (_replay.is_playing()) _replay.stop();
 
   if (_sweep_wanted && spectrum_dock_open) {
     update_sweep_span();
@@ -269,12 +317,24 @@ void App::on_radio_opened() {
   }
 }
 
+void App::update_wake_lock() {
+  const bool active = (_status.open && (_status.mode == RadioMode::Watch || _status.mode == RadioMode::Scan ||
+                                        _status.mode == RadioMode::Sweep)) ||
+                      _dvr.is_recording() || _renderer.test_card_on() || _replay.is_playing();
+  if (active != _wake_locked) {
+    _wake_locked = active;
+    if (active) SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+    else SetThreadExecutionState(ES_CONTINUOUS);
+  }
+}
+
 void App::tick() {
   const int64_t now = steady_ms();
   if (_need_radio_up_ui.exchange(false)) {
     on_radio_opened();
   }
   poll_radio(now);
+  update_wake_lock();
 }
 
 void App::poll_radio(int64_t now_ms) {
@@ -289,7 +349,6 @@ void App::poll_radio(int64_t now_ms) {
     _last_status_poll_ms = now_ms;
     _status = parse_radio_status(_radio->status_json());
 
-    // Update found pilots from scan
     if (!_status.pilots.empty()) {
       _found.clear();
       for (const auto &p : _status.pilots) {
@@ -300,7 +359,6 @@ void App::poll_radio(int64_t now_ms) {
       });
     }
 
-    // Track scan completion -> adopt chosen channel or report nothing found
     if (_prev_mode == RadioMode::Scan && _status.mode == RadioMode::Watch) {
       _no_video_found = _found.empty();
       if (_status.watch_hz > 0) {
@@ -315,28 +373,29 @@ void App::poll_radio(int64_t now_ms) {
     }
     _prev_mode = _status.mode;
 
-    // Track CPU overload warning
     const bool watching = (_status.mode == RadioMode::Watch);
     _cpu_behind = _keeping_up.update(_status, watching, now_ms);
 
-    // Track bank movement (detect stall)
-    if (_status.banks >= 0) {
-      if (_status.banks != _last_banks_seen) {
-        _last_banks_seen = _status.banks;
-        _last_banks_moved_ms = now_ms;
-      }
+    if (_status.banks >= 0 && _status.banks != _last_banks_seen) {
+      _last_banks_seen = _status.banks;
+      _last_banks_moved_ms = now_ms;
     }
   }
 
-  // Poll spectrum when Spectrum dock is visible or during sweep
   const bool need_spec = spectrum_dock_open || (_status.mode == RadioMode::Sweep);
   if (need_spec && (now_ms - _last_spec_poll_ms >= 100)) {
     _last_spec_poll_ms = now_ms;
     const Plan pl = plan_for(_settings.spectrum_system, _settings.band, _settings.dji_model);
     _spectrum = parse_spectrum(_radio->spectrum_json(pl.span_lo * 1e6, pl.span_hi * 1e6));
+    if (_spectrum.valid && !_spectrum.empty() && _settings.spectrum_waterfall &&
+        (_status.mode == RadioMode::Sweep || _status.mode == RadioMode::Scan)) {
+      float top_db = 40.0f;
+      for (float v : _spectrum.db)
+        if (!std::isnan(v) && v > top_db) top_db = std::ceil(v / 10.0f) * 10.0f;
+      _renderer.push_waterfall_row(_spectrum.db.data(), static_cast<int>(_spectrum.db.size()), top_db);
+    }
   }
 
-  // Poll full 6-band spectrum (5340..5955 MHz) for the All-Bands Channel Matrix
   const bool need_full = channel_matrix_open || (_status.mode == RadioMode::Scan) || (_status.mode == RadioMode::Sweep);
   if (need_full && (now_ms - _last_full_spec_poll_ms >= 250)) {
     _last_full_spec_poll_ms = now_ms;
@@ -383,6 +442,7 @@ void App::tune_mhz(double mhz, const std::optional<Channel> &ch) {
   _settings.save();
   update_card_label();
   if (_renderer.test_card_on()) _renderer.set_test_card(false);
+  if (_replay.is_playing()) _replay.stop();
   if (_radio && _radio->is_open()) {
     _renderer.clear();
     _radio->watch(mhz * 1e6);
@@ -394,6 +454,7 @@ void App::start_scan() {
   _no_video_found = false;
   _found.clear();
   if (_renderer.test_card_on()) _renderer.set_test_card(false);
+  if (_replay.is_playing()) _replay.stop();
   if (_radio && _radio->is_open()) {
     _renderer.clear();
     _radio->scan(_settings.channel_mhz > 0 ? _settings.channel_mhz * 1e6 : 0.0);
@@ -409,6 +470,7 @@ void App::toggle_sweep(bool on) {
     return;
   }
   if (on) {
+    _renderer.clear_waterfall();
     update_sweep_span();
   } else {
     if (_settings.channel_mhz > 0) _radio->watch(_settings.channel_mhz * 1e6);
@@ -443,15 +505,19 @@ void App::apply_signal_settings(bool retune_if_needed) {
 }
 
 void App::apply_picture_settings() {
-  if (!_radio) return;
   kp::PictureOpts p;
   p.comb = _settings.comb;
   p.smooth_lines = _settings.smooth_lines;
   p.strips = !_settings.vsync;
-  _radio->set_picture(p);
+  if (_radio) _radio->set_picture(p);
+  _replay.set_picture(p);
 }
 
-void App::save_settings() { _settings.save(); }
+void App::save_settings() {
+  _settings.sidebar_open = sidebar_open;
+  _settings.spectrum_dock_open = spectrum_dock_open;
+  _settings.save();
+}
 
 void App::request_connect() {
   _want_connected = true;
@@ -474,10 +540,107 @@ void App::request_usb3_switch(bool force) {
   _rescan_now = true;
 }
 
-void App::set_test_card(bool on) {
-  if (on && _radio && _radio->is_open()) {
+void App::toggle_dvr() {
+  if (_dvr.is_recording()) {
+    const std::string p = _dvr.current_path();
+    const uint64_t n = _dvr.frames_written();
+    _dvr.stop();
+    show_toast("DVR gespeichert (" + std::to_string(n) + " Frames): " +
+                   std::filesystem::path(p).filename().string(),
+               4.0);
+    return;
+  }
+  const int w = _renderer.preview_width() > 0 ? _renderer.preview_width() : 720;
+  const int h = _renderer.preview_height() > 0 ? _renderer.preview_height() : 576;
+  const int fps = (_status.video.locked && _status.video.fps > 20.0)
+                      ? std::clamp(static_cast<int>(std::lround(_status.video.fps)), 25, 60)
+                      : 30;
+  const std::string path = (std::filesystem::path(recordings_dir()) / ("dvr-" + timestamp_str() + ".mp4")).string();
+  if (_dvr.start(path, w, h, fps)) {
+    show_toast("DVR-Aufnahme gestartet: " + std::filesystem::path(path).filename().string(), 3.0);
+  } else {
+    show_toast("DVR-Fehler: " + _dvr.last_error(), 4.0);
+  }
+}
+
+void App::take_screenshot() {
+  std::vector<uint8_t> rgbx;
+  int w = 0, h = 0;
+  if (!_renderer.copy_snapshot(rgbx, w, h)) {
+    show_toast("Kein Bild für Screenshot verfügbar.");
+    return;
+  }
+  const std::string path = (std::filesystem::path(recordings_dir()) / ("shot-" + timestamp_str() + ".png")).string();
+  std::string err;
+  if (DvrRecorder::save_png(path, rgbx.data(), w, h, &err)) {
+    KP_LOGI("screenshot saved -> %s", path.c_str());
+    show_toast("Screenshot gespeichert: " + std::filesystem::path(path).filename().string(), 3.5);
+  } else {
+    show_toast("Screenshot fehlgeschlagen: " + err, 4.0);
+  }
+}
+
+void App::open_recordings_folder() {
+  const std::string dir = recordings_dir();
+  ShellExecuteA(nullptr, "open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+void App::open_zadig_website() {
+  ShellExecuteA(nullptr, "open", "https://zadig.akeo.ie/", nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+void App::open_device_manager() {
+  ShellExecuteA(nullptr, "open", "devmgmt.msc", nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+void App::open_iq_replay_dialog(HWND owner) {
+  wchar_t file_buf[MAX_PATH]{};
+  OPENFILENAMEW ofn{};
+  ofn.lStructSize = sizeof(ofn);
+  ofn.hwndOwner = owner;
+  ofn.lpstrFilter = L"IQ-Aufnahmen (*.cs16)\0*.cs16\0Alle Dateien (*.*)\0*.*\0";
+  ofn.lpstrFile = file_buf;
+  ofn.nMaxFile = MAX_PATH;
+  ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+  if (!GetOpenFileNameW(&ofn)) return;
+
+  const int n = WideCharToMultiByte(CP_UTF8, 0, file_buf, -1, nullptr, 0, nullptr, nullptr);
+  if (n <= 1) return;
+  std::string path(static_cast<size_t>(n - 1), '\0');
+  WideCharToMultiByte(CP_UTF8, 0, file_buf, -1, path.data(), n, nullptr, nullptr);
+
+  if (_radio && _radio->is_open()) {
     _sweep_wanted = false;
     _radio->idle();
+  }
+  if (_renderer.test_card_on()) _renderer.set_test_card(false);
+  _renderer.clear();
+
+  kp::PictureOpts p;
+  p.comb = _settings.comb;
+  p.smooth_lines = _settings.smooth_lines;
+  p.strips = !_settings.vsync;
+
+  if (_replay.start(path, [this](const kp::Frame &f) { _renderer.post_frame(f); }, p)) {
+    show_toast("IQ-Wiedergabe gestartet: " + _replay.status_summary(), 3.5);
+  } else {
+    show_toast("Konnte .cs16-Datei nicht öffnen.");
+  }
+}
+
+void App::stop_iq_replay() {
+  _replay.stop();
+  _renderer.clear();
+  show_toast("IQ-Wiedergabe gestoppt.");
+}
+
+void App::set_test_card(bool on) {
+  if (on) {
+    if (_replay.is_playing()) _replay.stop();
+    if (_radio && _radio->is_open()) {
+      _sweep_wanted = false;
+      _radio->idle();
+    }
   }
   _renderer.set_test_card(on);
   show_toast(on ? "Testbild aktiviert (30 fps, kein Adapter erforderlich)" : "Testbild deaktiviert");
@@ -499,16 +662,7 @@ void App::start_iq_recording(double seconds) {
     show_toast("Kein Adapter verbunden – IQ-Aufnahme benötigt laufenden Kanal.");
     return;
   }
-  auto dir = std::filesystem::path(Settings::config_dir()) / "recordings";
-  std::error_code ec;
-  std::filesystem::create_directories(dir, ec);
-  const auto t_c = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
-  std::tm tm_buf{};
-  localtime_s(&tm_buf, &t_c);
-  char stamp[32];
-  std::snprintf(stamp, sizeof(stamp), "rec-%04d%02d%02d-%02d%02d%02d", tm_buf.tm_year + 1900, tm_buf.tm_mon + 1,
-                tm_buf.tm_mday, tm_buf.tm_hour, tm_buf.tm_min, tm_buf.tm_sec);
-  std::string prefix = (dir / stamp).string();
+  const std::string prefix = (std::filesystem::path(recordings_dir()) / ("rec-" + timestamp_str())).string();
   _radio->record(seconds, prefix);
   show_toast("IQ-Aufnahme (" + std::to_string(static_cast<int>(seconds)) + " s) -> " + prefix + ".cs16", 4.5);
 }

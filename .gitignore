@@ -1,7 +1,11 @@
 build/
 out/
+dist/
 .vs/
 *.user
 *.suo
 *.log
 *.cs16
+*.zip
+third_party/fpvdroid/
+third_party/imgui/

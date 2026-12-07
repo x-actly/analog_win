@@ -199,7 +199,7 @@ add_library(fpvwin_radio STATIC
 )
 target_compile_features(fpvwin_radio PUBLIC cxx_std_20)
 target_include_directories(fpvwin_radio PUBLIC "${FPVDROID_ROOT}/native/radio")
-target_link_libraries(fpvwin_radio PUBLIC fpvwin_dsp wsdrcore)
+target_link_libraries(fpvwin_radio PUBLIC fpvwin_dsp wsdrcore avrt)
 if(MSVC)
   target_compile_options(fpvwin_radio PRIVATE /O2 /W2 /utf-8)
 endif()

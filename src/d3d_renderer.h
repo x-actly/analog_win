@@ -9,6 +9,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -36,6 +37,8 @@ struct CanvasRect {
 
 class D3DRenderer {
  public:
+  using FullFrameCallback = std::function<void(const uint8_t *rgbx, int w, int h)>;
+
   D3DRenderer() = default;
   ~D3DRenderer();
 
@@ -43,7 +46,13 @@ class D3DRenderer {
   void shutdown();
   void resize(int width, int height);
 
-  // Thread-safe: called from kp::Radio decode thread or test card thread.
+  // Optional callback fired when a full frame finishes (used by DvrRecorder)
+  void set_full_frame_callback(FullFrameCallback cb);
+
+  // Copy the latest picture (video or card) for PNG screenshot saving
+  bool copy_snapshot(std::vector<uint8_t> &out_rgbx, int &out_w, int &out_h);
+
+  // Thread-safe: called from kp::Radio decode thread, IQ replay thread, or test card thread.
   void post_frame(const kp::Frame &f);
   void clear();
   void hold_picture(int ms);
@@ -54,6 +63,11 @@ class D3DRenderer {
   // Called on UI/render thread each frame. video_rect defines the visible canvas area (excluding docked panels).
   void begin_frame(const Settings &settings, const CanvasRect &video_rect);
   void end_frame(bool vsync);
+
+  // Spectrum waterfall texture (GPU-accelerated scrolling spectrogram)
+  void push_waterfall_row(const float *db_bins, int bin_count, float max_db);
+  void clear_waterfall();
+  ID3D11ShaderResourceView *waterfall_srv() const { return _wf_srv.Get(); }
 
   ID3D11Device *device() const { return _dev.Get(); }
   ID3D11DeviceContext *context() const { return _ctx.Get(); }
@@ -66,22 +80,33 @@ class D3DRenderer {
   bool tearing_supported() const { return _tearing; }
   LatencySnapshot latency();
 
-  // Wait briefly on swapchain waitable object for lower input/display latency
   void wait_frame_latency();
 
  private:
   struct RectF {
     float x, y, w, h;
   };
+  struct GradeParams {
+    float gain = 1.0f;
+    float contrast = 1.0f;
+    float saturation = 1.0f;
+    float gamma = 1.0f;
+    float sharpen = 0.0f;
+    float overscan = 0.0f;
+    float alpha = 1.0f;
+    bool bicubic = true;
+  };
+
   static RectF compute_layout(const RectF &win, float aspect, FitMode fit, float scale);
 
   bool create_swapchain_and_rtv(HWND hwnd, int width, int height);
   bool create_pipeline();
   void ensure_video_texture(int w, int h);
   void ensure_card_texture(float aspect, const std::string &label);
-  void upload_pending();
+  void ensure_waterfall_texture(int w, int h);
+  void upload_pending(double hold_timeout_s);
   void draw_quad(ID3D11ShaderResourceView *srv, int tex_w, int tex_h, const RectF &dst,
-                 const D3D11_RECT &scissor, float gain, bool bicubic);
+                 const D3D11_RECT &scissor, const GradeParams &gp);
   void update_refresh_hz(HWND hwnd);
   void stop_test_card();
 
@@ -110,8 +135,16 @@ class D3DRenderer {
 
   Microsoft::WRL::ComPtr<ID3D11Texture2D> _card_tex;
   Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> _card_srv;
+  std::vector<uint8_t> _card_px;
   int _card_w = 0, _card_h = 0;
   std::string _card_built_label;
+
+  // Spectrum Waterfall GPU texture (scrolling rows)
+  static constexpr int kWfW = 512;
+  static constexpr int kWfH = 96;
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> _wf_tex;
+  Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> _wf_srv;
+  std::vector<uint32_t> _wf_rgba;
 
   // Thread-safe staging buffer for incoming decoder frames/strips
   std::mutex _fm;
@@ -124,6 +157,9 @@ class D3DRenderer {
   double _last_frame_s = 0.0;
   double _hold_until_s = 0.0;
   std::string _label;
+
+  std::mutex _cb_m;
+  FullFrameCallback _full_frame_cb;
 
   // Latency measurement
   double _cur_t0 = 0.0, _cur_t1 = 0.0;
