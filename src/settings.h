@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #pragma once
+#include <map>
 #include <string>
 
 #include "channels.h"
@@ -26,6 +27,14 @@ struct Settings {
   bool brightness_set = false;
   float brightness = 1.0f;  // 0 .. 1 (HLG curve)
 
+  // GPU Image Post-Processing
+  float contrast = 1.0f;    // 0.5 .. 1.8
+  float saturation = 1.0f;  // 0.0 .. 2.0
+  float gamma = 1.0f;       // 0.5 .. 1.8
+  float sharpen = 0.0f;     // 0.0 .. 1.0 (unsharp / CAS)
+  float overscan = 0.0f;    // 0.0 .. 0.08 (0% .. 8% edge crop)
+  float hold_timeout_s = 1.8f;  // 0.5 .. 5.0 s before fading to NO SIGNAL
+
   // Picture
   bool comb = true;
   bool smooth_lines = true;
@@ -43,6 +52,22 @@ struct Settings {
   // Spectrum
   ChannelSystem spectrum_system = ChannelSystem::Analog;
   int dji_model = 0;
+  bool spectrum_waterfall = true;
+
+  // Desktop Window & Dock Persistence
+  int win_x = -1;
+  int win_y = -1;
+  int win_w = 1280;
+  int win_h = 760;
+  bool win_maximized = false;
+  bool sidebar_open = true;
+  float sidebar_width = 368.0f;
+  bool spectrum_dock_open = false;
+  float spectrum_height = 280.0f;
+  bool hud_overlay = true;  // compact HUD over video in theater/fullscreen mode
+
+  // Custom pilot / channel labels (e.g. "R4" -> "Max")
+  std::map<std::string, std::string> pilot_labels;
 
   static constexpr float kScaleMin = 0.5f;
   static constexpr float kScaleMax = 1.5f;
@@ -53,6 +78,8 @@ struct Settings {
 
   float aspect() const { return wide ? (16.0f / 9.0f) : (4.0f / 3.0f); }
   float brightness_gain() const;
+  std::string pilot_label(const std::string &ch_name) const;
+  void set_pilot_label(const std::string &ch_name, const std::string &label);
 
   void choose(const std::optional<Channel> &ch, double mhz);
 

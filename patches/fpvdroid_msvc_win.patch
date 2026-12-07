@@ -1,0 +1,393 @@
+diff --git a/native/dsp/biquad.h b/native/dsp/biquad.h
+index ac77e99..4817064 100644
+--- a/native/dsp/biquad.h
++++ b/native/dsp/biquad.h
+@@ -50,8 +50,56 @@ struct Biquad {
+ // Biquads side by side, one per lane of a vector of 4 (or 2) floats (NEON on a phone, SSE on a PC): each lane
+ // goes through exactly Biquad::run's arithmetic, all of them in one step. For filters that run on every sample:
+ // a step of each on its own is most of their cost.
++#ifdef _MSC_VER
++#include <cstdint>
++#include <cstring>
++#include <emmintrin.h>
++struct alignas(16) v4f {
++  float e[4];
++  float &operator[](int i) { return e[i]; }
++  float operator[](int i) const { return e[i]; }
++  __m128 m() const { return _mm_load_ps(e); }
++  static v4f from(__m128 r) { v4f o; _mm_store_ps(o.e, r); return o; }
++  v4f &operator+=(const v4f &o) { _mm_store_ps(e, _mm_add_ps(m(), o.m())); return *this; }
++  v4f &operator-=(const v4f &o) { _mm_store_ps(e, _mm_sub_ps(m(), o.m())); return *this; }
++  v4f &operator*=(const v4f &o) { _mm_store_ps(e, _mm_mul_ps(m(), o.m())); return *this; }
++  v4f &operator+=(float s) { _mm_store_ps(e, _mm_add_ps(m(), _mm_set1_ps(s))); return *this; }
++  v4f &operator*=(float s) { _mm_store_ps(e, _mm_mul_ps(m(), _mm_set1_ps(s))); return *this; }
++};
++inline v4f operator+(const v4f &a, const v4f &b) { return v4f::from(_mm_add_ps(a.m(), b.m())); }
++inline v4f operator-(const v4f &a, const v4f &b) { return v4f::from(_mm_sub_ps(a.m(), b.m())); }
++inline v4f operator*(const v4f &a, const v4f &b) { return v4f::from(_mm_mul_ps(a.m(), b.m())); }
++inline v4f operator/(const v4f &a, const v4f &b) { return v4f::from(_mm_div_ps(a.m(), b.m())); }
++inline v4f operator-(const v4f &a) { return v4f::from(_mm_xor_ps(a.m(), _mm_set1_ps(-0.0f))); }
++inline v4f operator+(const v4f &a, float s) { return v4f::from(_mm_add_ps(a.m(), _mm_set1_ps(s))); }
++inline v4f operator+(float s, const v4f &a) { return v4f::from(_mm_add_ps(_mm_set1_ps(s), a.m())); }
++inline v4f operator-(const v4f &a, float s) { return v4f::from(_mm_sub_ps(a.m(), _mm_set1_ps(s))); }
++inline v4f operator-(float s, const v4f &a) { return v4f::from(_mm_sub_ps(_mm_set1_ps(s), a.m())); }
++inline v4f operator*(const v4f &a, float s) { return v4f::from(_mm_mul_ps(a.m(), _mm_set1_ps(s))); }
++inline v4f operator*(float s, const v4f &a) { return v4f::from(_mm_mul_ps(_mm_set1_ps(s), a.m())); }
++inline v4f operator/(const v4f &a, float s) { return v4f::from(_mm_div_ps(a.m(), _mm_set1_ps(s))); }
++
++struct alignas(8) v2f {
++  float e[2];
++  float &operator[](int i) { return e[i]; }
++  float operator[](int i) const { return e[i]; }
++  v2f &operator+=(const v2f &o) { e[0] += o.e[0]; e[1] += o.e[1]; return *this; }
++  v2f &operator-=(const v2f &o) { e[0] -= o.e[0]; e[1] -= o.e[1]; return *this; }
++  v2f &operator*=(const v2f &o) { e[0] *= o.e[0]; e[1] *= o.e[1]; return *this; }
++};
++inline v2f operator+(const v2f &a, const v2f &b) { return {{a.e[0]+b.e[0], a.e[1]+b.e[1]}}; }
++inline v2f operator-(const v2f &a, const v2f &b) { return {{a.e[0]-b.e[0], a.e[1]-b.e[1]}}; }
++inline v2f operator*(const v2f &a, const v2f &b) { return {{a.e[0]*b.e[0], a.e[1]*b.e[1]}}; }
++inline v2f operator*(const v2f &a, float s) { return {{a.e[0]*s, a.e[1]*s}}; }
++inline v2f operator*(float s, const v2f &a) { return {{s*a.e[0], s*a.e[1]}}; }
++inline v2f operator+(const v2f &a, float s) { return {{a.e[0]+s, a.e[1]+s}}; }
++inline v2f operator+(float s, const v2f &a) { return {{s+a.e[0], s+a.e[1]}}; }
++inline v2f operator-(const v2f &a, float s) { return {{a.e[0]-s, a.e[1]-s}}; }
++inline v2f operator-(float s, const v2f &a) { return {{s-a.e[0], s-a.e[1]}}; }
++#else
+ typedef float v4f __attribute__((vector_size(16)));
+ typedef float v2f __attribute__((vector_size(8)));
++#endif
+ template <typename V> struct BiquadN {
+   V b0{}, b1{}, b2{}, a1{}, a2{}, z1{}, z2{};
+   void load(int i, const Biquad &q) {
+diff --git a/native/dsp/dc_restore.cpp b/native/dsp/dc_restore.cpp
+index a6d81cd..c3d254c 100644
+--- a/native/dsp/dc_restore.cpp
++++ b/native/dsp/dc_restore.cpp
+@@ -61,7 +61,38 @@ inline v4f get(const float *p) {
+ }
+ inline void put(float *p, v4f v) { std::memcpy(p, &v, sizeof v); }
+ inline float sum(v4f v) { return (v[0] + v[1]) + (v[2] + v[3]); }
++#ifdef _MSC_VER
++struct alignas(16) v4i {
++  int32_t e[4];
++  int32_t &operator[](int i) { return e[i]; }
++  int32_t operator[](int i) const { return e[i]; }
++  __m128i m() const { return _mm_load_si128(reinterpret_cast<const __m128i *>(e)); }
++  static v4i from(__m128i r) { v4i o; _mm_store_si128(reinterpret_cast<__m128i *>(o.e), r); return o; }
++  v4i &operator-=(const v4i &o) { _mm_store_si128(reinterpret_cast<__m128i *>(e), _mm_sub_epi32(m(), o.m())); return *this; }
++};
++inline v4i bit_to_i(v4f a) { return v4i::from(_mm_castps_si128(a.m())); }
++inline v4f bit_to_f(v4i a) { return v4f::from(_mm_castsi128_ps(a.m())); }
++inline v4i operator>(const v4f &a, const v4f &b) { return v4i::from(_mm_castps_si128(_mm_cmpgt_ps(a.m(), b.m()))); }
++inline v4i operator<(const v4f &a, const v4f &b) { return v4i::from(_mm_castps_si128(_mm_cmplt_ps(a.m(), b.m()))); }
++inline v4i operator&(const v4i &a, const v4i &b) { return v4i::from(_mm_and_si128(a.m(), b.m())); }
++inline v4i operator|(const v4i &a, const v4i &b) { return v4i::from(_mm_or_si128(a.m(), b.m())); }
++inline v4i operator~(const v4i &a) { return v4i::from(_mm_xor_si128(a.m(), _mm_set1_epi32(-1))); }
++inline v4f all(float x) { return v4f::from(_mm_set1_ps(x)); }
++inline v4f first_as_second(v4f v) { return v4f::from(_mm_movelh_ps(_mm_setzero_ps(), v.m())); }
++inline v4f sum_twice(v4f v) {
++  __m128 a = v.m();
++  return v4f::from(_mm_add_ps(a, _mm_shuffle_ps(a, a, _MM_SHUFFLE(1, 0, 3, 2))));
++}
++inline v4f changed_over(v4f v) {
++  __m128 a = v.m();
++  return v4f::from(_mm_shuffle_ps(a, a, _MM_SHUFFLE(2, 3, 0, 1)));
++}
++inline v4i changed_over(v4i v) { return v4i::from(_mm_shuffle_epi32(v.m(), _MM_SHUFFLE(2, 3, 0, 1))); }
++inline v4f firsts(v4f a, v4f b) { return v4f::from(_mm_movelh_ps(a.m(), b.m())); }
++#else
+ typedef int v4i __attribute__((vector_size(16)));  // what comparing two v4f gives: all ones where true
++inline v4i bit_to_i(v4f a) { return (v4i)a; }
++inline v4f bit_to_f(v4i a) { return (v4f)a; }
+ 
+ // A vector of one value. And for two samples in one (I, Q, I, Q): the first sample where the second is and nothing
+ // where it was; the two samples' sum, twice over; each sample's I and Q changed over; the first samples of two
+@@ -72,6 +103,7 @@ inline v4f sum_twice(v4f v) { return v + __builtin_shufflevector(v, v, 2, 3, 0,
+ inline v4f changed_over(v4f v) { return __builtin_shufflevector(v, v, 1, 0, 3, 2); }
+ inline v4i changed_over(v4i v) { return __builtin_shufflevector(v, v, 1, 0, 3, 2); }
+ inline v4f firsts(v4f a, v4f b) { return __builtin_shufflevector(a, b, 0, 1, 4, 5); }
++#endif
+ inline v4f larger(v4f a, v4f b) {
+   v4f r;
+   for (int k = 0; k < 4; k++) r[k] = a[k] > b[k] ? a[k] : b[k];
+@@ -131,7 +163,7 @@ inline Seen look(const float *f, int m, int step, const Circle &cir) {
+     p2v += power * power;
+     most = larger(most, sq);
+     const v4i near = smaller(sq, qs) > diag * power;
+-    const v4f d = (v4f)((v4i)power & near);
++    const v4f d = bit_to_f(bit_to_i(power) & near);
+     dsv += d;
+     d2v += d * d;
+     dnv -= near;
+@@ -298,14 +330,14 @@ inline void make_whole(float *f, float g, float nr, float ni, const Carried &c)
+     const v4f p = m + gv * (before + first_as_second(y));
+     const v4f x = y + p, xx = x * x, other = changed_over(xx);  // each component's square, and the other one's
+     const v4i low = (xx + other) < a2;                          // the sample is short of the carrier
+-    const v4i cut = (v4f)((v4i)y & ~sign) > limit;              // this component is at its limit
++    const v4i cut = bit_to_f(bit_to_i(y) & ~sign) > limit;              // this component is at its limit
+     const v4i mend = low & cut & ~changed_over(cut);            // ... and the other one is not
+     // the cut component made up: a sqrt(1 - t), t = the other's square over a^2 (under 0.4 where one is cut: the
+     // series is right to 2 in 1000 there), with the sign it has
+     const v4f t = smaller(other * ia2, one);
+     const v4f made = size * (one - t * (half + t * (eighth + sixteenth * t)));
+-    const v4f whole = (v4f)((v4i)made | ((v4i)y & sign)) - p;
+-    put(f + j, f0 + (v4f)((v4i)(whole - y) & mend));
++    const v4f whole = bit_to_f(bit_to_i(made) | (bit_to_i(y) & sign)) - p;
++    put(f + j, f0 + bit_to_f(bit_to_i(whole - y) & mend));
+     before += sum_twice(y);
+   }
+ }
+diff --git a/native/dsp/line_draw.cpp b/native/dsp/line_draw.cpp
+index 9e85b59..3ed48cb 100644
+--- a/native/dsp/line_draw.cpp
++++ b/native/dsp/line_draw.cpp
+@@ -84,7 +84,11 @@ void LineDrawer::draw_colour(uint32_t *row, const SampleRings &R, double base, f
+   // question asked inside it was 3 % slower with clang), and the same arithmetic (fast-math folds a k_uv that does
+   // not change along the line into the turn, which one loop for both cannot: the phone's pictures came out other
+   // in the last bits).
++#ifdef _MSC_VER
++  const auto pixels = [&](const float *const sized) {
++#else
+   const auto pixels = [&](const float *const sized) __attribute__((always_inline)) {
++#endif
+     for (int x = x0; x < x1; x += 4) {
+       const int cnt = std::min(4, x1 - x);
+       v4f a, b, f, c0r, c0i, c1r, c1i, fc;
+diff --git a/native/dsp/line_separator.cpp b/native/dsp/line_separator.cpp
+index de64c71..2790247 100644
+--- a/native/dsp/line_separator.cpp
++++ b/native/dsp/line_separator.cpp
+@@ -23,8 +23,13 @@ inline v4f ld(const float *p) {
+ }
+ inline void st(float *p, v4f v) { std::memcpy(p, &v, sizeof v); }
+ inline v4f all(float x) { return v4f{x, x, x, x}; }
++#ifdef _MSC_VER
++inline v4f vmin(v4f a, v4f b) { return v4f::from(_mm_min_ps(a.m(), b.m())); }
++inline v4f vmax(v4f a, v4f b) { return v4f::from(_mm_max_ps(a.m(), b.m())); }
++#else
+ inline v4f vmin(v4f a, v4f b) { return a < b ? a : b; }
+ inline v4f vmax(v4f a, v4f b) { return a > b ? a : b; }
++#endif
+ inline v4f vabs(v4f a) { return vmax(a, -a); }
+ 
+ double bessel_i0(double x) {
+diff --git a/native/dsp/log.h b/native/dsp/log.h
+index 173d409..c84fbca 100644
+--- a/native/dsp/log.h
++++ b/native/dsp/log.h
+@@ -8,7 +8,11 @@ enum class LogLevel { Debug, Info, Warn, Error };
+ using LogSink = void (*)(LogLevel, const char *line);
+ void set_log_sink(LogSink s);
+ void set_log_debug(bool on);
++#ifdef _MSC_VER
++void logf(LogLevel l, const char *fmt, ...);
++#else
+ void logf(LogLevel l, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
++#endif
+ }  // namespace kp
+ 
+ #define KP_LOGD(...) ::kp::logf(::kp::LogLevel::Debug, __VA_ARGS__)
+diff --git a/native/dsp/picture_filters.cpp b/native/dsp/picture_filters.cpp
+index 9beb1dd..bb19ea7 100644
+--- a/native/dsp/picture_filters.cpp
++++ b/native/dsp/picture_filters.cpp
+@@ -79,7 +79,11 @@ template <bool kCol> void notch_run(NotchState &st, const NotchIn &r) {
+   v4f ya_was{}, yb_was{};  // the two vectors' outputs of the step before
+   // One step, t = 0 .. n + 1. A: the first sections have a sample (t); B: the second have one (t - 1); N: the
+   // notch has one (t - 2).
++#ifdef _MSC_VER
++  const auto one = [&](size_t t, bool A, bool B, bool N) {
++#else
+   const auto one = [&](size_t t, bool A, bool B, bool N) __attribute__((always_inline)) {
++#endif
+     v4f in{};
+     if (A) {
+       const float x = r.x[t];
+@@ -105,7 +109,11 @@ template <bool kCol> void notch_run(NotchState &st, const NotchIn &r) {
+     ya_was = ya;
+   };
+   // (both in line: left as a function of its own, this one would have the loop's filters kept in memory for it)
++#ifdef _MSC_VER
++  const auto edge = [&](size_t t) { one(t, t < n, t >= 1 && t <= n, t >= 2); };
++#else
+   const auto edge = [&](size_t t) __attribute__((always_inline)) { one(t, t < n, t >= 1 && t <= n, t >= 2); };
++#endif
+   size_t t = 0;
+   for (; t < 2 && t < n + 2; t++) edge(t);
+   // (several steps to a pass: what a step hands on then stays where it is from one to the next)
+diff --git a/native/dsp/pixels.h b/native/dsp/pixels.h
+index 0edd734..f3d35db 100644
+--- a/native/dsp/pixels.h
++++ b/native/dsp/pixels.h
+@@ -8,6 +8,24 @@
+ 
+ namespace kp {
+ 
++#ifdef _MSC_VER
++struct alignas(16) v4u {
++  uint32_t e[4];
++  uint32_t &operator[](int i) { return e[i]; }
++  uint32_t operator[](int i) const { return e[i]; }
++  __m128i m() const { return _mm_load_si128(reinterpret_cast<const __m128i *>(e)); }
++  static v4u from(__m128i r) { v4u o; _mm_store_si128(reinterpret_cast<__m128i *>(o.e), r); return o; }
++};
++inline v4u operator|(const v4u &a, const v4u &b) { return v4u::from(_mm_or_si128(a.m(), b.m())); }
++inline v4u operator|(uint32_t s, const v4u &b) { return v4u::from(_mm_or_si128(_mm_set1_epi32(static_cast<int>(s)), b.m())); }
++inline v4u operator<<(const v4u &a, int sh) { return v4u::from(_mm_slli_epi32(a.m(), sh)); }
++inline v4u byte_of(v4f z) {
++  __m128 v = _mm_mul_ps(z.m(), _mm_set1_ps(255.f));
++  v = _mm_max_ps(v, _mm_setzero_ps());
++  v = _mm_min_ps(v, _mm_set1_ps(255.f));
++  return v4u::from(_mm_cvttps_epi32(v));
++}
++#else
+ typedef uint32_t v4u __attribute__((vector_size(16)));
+ 
+ // Each of four values (0..1) to clamp(z * 255, 0, 255) truncated to a byte.
+@@ -18,6 +36,7 @@ inline v4u byte_of(v4f z) {
+   z = hi < z ? hi : z;
+   return __builtin_convertvector(z, v4u);
+ }
++#endif
+ inline v4u rgb_px(v4f r, v4f g, v4f b) { return 0xff000000u | byte_of(b) << 16 | byte_of(g) << 8 | byte_of(r); }
+ inline v4u grey_px(v4f y) {
+   const v4u q = byte_of(y);
+diff --git a/native/radio/combine.cpp b/native/radio/combine.cpp
+index 96221a0..24bec43 100644
+--- a/native/radio/combine.cpp
++++ b/native/radio/combine.cpp
+@@ -33,7 +33,20 @@ constexpr double kLagClear = 0.8;
+ constexpr size_t kLanes = 8;
+ 
+ // Four floats side by side (NEON on a phone, SSE on a PC), to and from memory wherever it lies.
++#ifdef _MSC_VER
++#include "biquad.h"
++using f4 = kp::v4f;
++#define KP_ALWAYS_INLINE __forceinline
++inline f4 interleave_lo(f4 a, f4 b) { return f4::from(_mm_unpacklo_ps(a.m(), b.m())); }
++inline f4 interleave_hi(f4 a, f4 b) { return f4::from(_mm_unpackhi_ps(a.m(), b.m())); }
++inline f4 swap_pairs(f4 u) { __m128 a = u.m(); return f4::from(_mm_shuffle_ps(a, a, _MM_SHUFFLE(2, 3, 0, 1))); }
++#else
+ typedef float f4 __attribute__((vector_size(16)));
++#define KP_ALWAYS_INLINE __attribute__((always_inline)) inline
++inline f4 interleave_lo(f4 a, f4 b) { return __builtin_shufflevector(a, b, 0, 4, 1, 5); }
++inline f4 interleave_hi(f4 a, f4 b) { return __builtin_shufflevector(a, b, 2, 6, 3, 7); }
++inline f4 swap_pairs(f4 u) { return __builtin_shufflevector(u, u, 1, 0, 3, 2); }
++#endif
+ inline f4 load4(const float *p) {
+   f4 v;
+   std::memcpy(&v, p, sizeof v);
+@@ -52,7 +65,7 @@ float sum(const float *s) {
+ // phone's compiler spent more on that than on the adding.)
+ // This and the other steps both modes take once a block (estimate(), phase(), tally()) are always_inline: left to
+ // the compiler, which calls them, the combiner took up to 4 % longer on the PC (g++).
+-__attribute__((always_inline)) inline std::array<float, 4> sums(const float *x, const float *y, size_t n) {
++KP_ALWAYS_INLINE std::array<float, 4> sums(const float *x, const float *y, size_t n) {
+   const size_t whole = n - n % kLanes;
+   float sa[2 * kLanes] = {}, sb[2 * kLanes] = {};
+   for (size_t i = 0; i < whole; i += kLanes)
+@@ -244,7 +257,7 @@ Combiner::Moments Combiner::moments(const float *x, const float *y, size_t n, co
+ // floored at the 12-bit quantisation and 40 dB SNR). kn: how far each path's noise goes toward this block's. The
+ // receiver noise hardly changes at a fixed gain, while each block's estimate of it is jumpy when the signal is
+ // strong (a small difference of two big numbers): it is averaged slowly, while the signal itself is tracked fast.
+-__attribute__((always_inline)) inline Combiner::Power Combiner::estimate(const Moments &m, double kn) {
++KP_ALWAYS_INLINE Combiner::Power Combiner::estimate(const Moments &m, double kn) {
+   const double k = _init ? 0.3 : 1.0;  // ~3 blocks (~150 us at 20 MS/s): far quicker than a fade
+   _m2a += (m.m2a - _m2a) * k;
+   _m4a += (m.m4a - _m4a) * k;
+@@ -268,13 +281,13 @@ __attribute__((always_inline)) inline Combiner::Power Combiner::estimate(const M
+ }
+ 
+ // The phase of A against B (unit size; none while they do not correlate at all): B turned by it is in step with A.
+-__attribute__((always_inline)) inline std::complex<double> Combiner::phase() const {
++KP_ALWAYS_INLINE std::complex<double> Combiner::phase() const {
+   const double ca = std::abs(_c);
+   return ca > 0 ? _c / ca : std::complex<double>(1, 0);
+ }
+ 
+ // The block in take_stats(): each path's SNR, the stream out's (snrc), and B's share of that.
+-__attribute__((always_inline)) inline void Combiner::tally(double snra, double snrb, double snrc, double share) {
++KP_ALWAYS_INLINE void Combiner::tally(double snra, double snrb, double snrc, double share) {
+   _sa += snra;
+   _sb += snrb;
+   _sc += snrc;
+@@ -331,8 +344,8 @@ void Combiner::combine_block(cf *a, const cf *b, size_t n) {
+       const f4 xr = load4(ar + i), xi = load4(ai + i), yr = load4(br + i), yi = load4(bi + i);
+       const f4 re = ua * xr + ubr * yr - ubi * yi;  // ua * x + ub * y
+       const f4 im = ua * xi + ubr * yi + ubi * yr;
+-      store4(x + 2 * i, __builtin_shufflevector(re, im, 0, 4, 1, 5));  // real, imaginary, real, ...
+-      store4(x + 2 * i + 4, __builtin_shufflevector(re, im, 2, 6, 3, 7));
++      store4(x + 2 * i, interleave_lo(re, im));  // real, imaginary, real, ...
++      store4(x + 2 * i + 4, interleave_hi(re, im));
+     }
+     for (; i < n; i++) {
+       const float ts = static_cast<float>(i + 1);
+@@ -394,7 +407,7 @@ void Combiner::select_block(cf *a, const cf *b, size_t n) {
+     size_t i = 0;
+     for (; i + 2 <= n; i += 2) {
+       const f4 u = load4(in + 2 * i) - dc;
+-      store4(x + 2 * i, w * u + v * __builtin_shufflevector(u, u, 1, 0, 3, 2));  // (re, im) * (wr + j wi)
++      store4(x + 2 * i, w * u + v * swap_pairs(u));  // (re, im) * (wr + j wi)
+     }
+     for (; i < n; i++) {
+       const float pr = in[2 * i] - dr, pi = in[2 * i + 1] - di;
+diff --git a/native/radio/recording.cpp b/native/radio/recording.cpp
+index 3d20a0a..c3769df 100644
+--- a/native/radio/recording.cpp
++++ b/native/radio/recording.cpp
+@@ -74,7 +74,7 @@ void Recording::end(double gain_db) {
+   const bool with_b = _b != nullptr;
+   if (_b) std::fclose(_b), _b = nullptr;
+   const std::string base = _prefix.substr(_prefix.find_last_of("/\\") + 1);
+-  if (FILE *j = std::fopen((_prefix + ".json").c_str(), "w")) {
++  if (FILE *j = std::fopen((_prefix + ".json").c_str(), "wb")) {
+     std::fprintf(j, "{\"format\":\"cs16\",\"sample_rate\":%.0f,\"centre_hz\":%.0f,\"shift_hz\":%.0f,\"samples\":%llu,"
+                  "\"source\":\"fpvDROID watch\",\"gain_db\":%.0f", _first.fs, _first.centre_hz, _first.shift_hz,
+                  (unsigned long long)_samples, gain_db);
+diff --git a/native/radio/thread_placement.cpp b/native/radio/thread_placement.cpp
+index 24fc6d9..6f89495 100644
+--- a/native/radio/thread_placement.cpp
++++ b/native/radio/thread_placement.cpp
+@@ -7,18 +7,42 @@
+ #include <string>
+ #include <vector>
+ 
++#ifdef _WIN32
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#include <windows.h>
++#include <avrt.h>
++#pragma comment(lib, "avrt.lib")
++#else
+ #include <sched.h>
+ #include <sys/resource.h>
+ #include <unistd.h>
++#endif
+ 
+ #include "log.h"
+ 
+ namespace kp {
+ 
+ void boost_thread(const char *what) {
++#ifdef _WIN32
++  const BOOL ok = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
++  // Disable Windows EcoQoS / Power Throttling so DSP/Decode threads stay on fast P-Cores
++  THREAD_POWER_THROTTLING_STATE pts{};
++  pts.Version = THREAD_POWER_THROTTLING_CURRENT_VERSION;
++  pts.ControlMask = THREAD_POWER_THROTTLING_EXECUTION_SPEED;
++  pts.StateMask = 0;  // 0 = high performance (no throttling)
++  SetThreadInformation(GetCurrentThread(), ThreadPowerThrottling, &pts, sizeof(pts));
++  // Register with Windows Multimedia Class Scheduler Service (Pro Audio) for deterministic low-jitter scheduling
++  DWORD task_idx = 0;
++  const HANDLE mm = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task_idx);
++  KP_LOGI("radio: %s thread priority HIGHEST (%s), MMCSS Pro Audio (%s)", what, ok ? "ok" : "refused",
++          mm ? "ok" : "unavailable");
++#else
+   const int tid = static_cast<int>(gettid());
+   const int rc = setpriority(PRIO_PROCESS, tid, -10);
+   KP_LOGI("radio: %s thread %d nice -10: %s", what, tid, rc == 0 ? "ok" : "refused");
++#endif
+ }
+ 
+ #if defined(__linux__)

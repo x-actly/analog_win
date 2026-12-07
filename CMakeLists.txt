@@ -44,7 +44,10 @@ add_executable(fpv_for_windows WIN32
   src/status_parse.cpp
   src/usb_monitor.cpp
   src/d3d_renderer.cpp
+  src/dvr_recorder.cpp
+  src/iq_replay.cpp
   src/ui.cpp
+  assets/app.rc
 )
 target_include_directories(fpv_for_windows PRIVATE src)
 target_link_libraries(fpv_for_windows PRIVATE
@@ -54,6 +57,14 @@ target_link_libraries(fpv_for_windows PRIVATE
   shell32
   user32
   gdi32
+  winmm
+  avrt
+  comdlg32
+  mfplat
+  mfreadwrite
+  mfuuid
+  windowscodecs
+  ole32
 )
 target_compile_definitions(fpv_for_windows PRIVATE
   NOMINMAX

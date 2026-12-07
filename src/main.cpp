@@ -6,11 +6,13 @@
 #include <dbt.h>
 #include <dwmapi.h>
 #include <shellapi.h>
+#include <timeapi.h>
 
 #include <imgui.h>
 #include <imgui_impl_dx11.h>
 #include <imgui_impl_win32.h>
 
+#include <algorithm>
 #include <cstring>
 #include <string>
 
@@ -22,11 +24,14 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg
 namespace {
 
 fpvwin::App *g_app = nullptr;
+fpvwin::Ui *g_ui = nullptr;
 HWND g_hwnd = nullptr;
 WINDOWPLACEMENT g_prev_wp{sizeof(WINDOWPLACEMENT)};
 bool g_fullscreen = false;
 int g_win_w = 1280;
-int g_win_h = 720;
+int g_win_h = 760;
+float g_dpi_scale = 1.0f;
+bool g_dpi_dirty = false;
 
 void set_fullscreen(bool on) {
   if (!g_hwnd || on == g_fullscreen) return;
@@ -34,7 +39,7 @@ void set_fullscreen(bool on) {
   if (on) {
     MONITORINFO mi{sizeof(MONITORINFO)};
     if (GetWindowPlacement(g_hwnd, &g_prev_wp) &&
-        GetMonitorInfoW(MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTOPRIMARY), &mi)) {
+        GetMonitorInfoW(MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTONEAREST), &mi)) {
       SetWindowLongPtrW(g_hwnd, GWL_STYLE, style & ~WS_OVERLAPPEDWINDOW);
       SetWindowPos(g_hwnd, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top,
                    mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top,
@@ -51,6 +56,26 @@ void set_fullscreen(bool on) {
   if (g_app) g_app->fullscreen = g_fullscreen;
 }
 
+void rebuild_ui_font(float dpi_scale) {
+  ImGuiIO &io = ImGui::GetIO();
+  io.Fonts->Clear();
+  const char *candidates[] = {
+      "C:\\Windows\\Fonts\\segoeui.ttf",
+      "C:\\Windows\\Fonts\\arial.ttf",
+  };
+  static const ImWchar ranges[] = {0x0020, 0x00FF, 0x2013, 0x2022, 0x2190, 0x2193, 0x25CF, 0x25CF, 0};
+  const float px = std::round(16.0f * dpi_scale);
+  bool loaded = false;
+  for (const char *path : candidates) {
+    if (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) {
+      io.Fonts->AddFontFromFileTTF(path, px, nullptr, ranges);
+      loaded = true;
+      break;
+    }
+  }
+  if (!loaded) io.Fonts->AddFontDefault();
+}
+
 LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   if (ImGui_ImplWin32_WndProcHandler(hwnd, msg, wp, lp)) return 1;
 
@@ -63,6 +88,17 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       }
       return 0;
 
+    case WM_DPICHANGED: {
+      const UINT dpi = HIWORD(wp);
+      g_dpi_scale = std::clamp(static_cast<float>(dpi) / 96.0f, 0.75f, 3.0f);
+      g_dpi_dirty = true;
+      if (auto *rc = reinterpret_cast<const RECT *>(lp)) {
+        SetWindowPos(hwnd, nullptr, rc->left, rc->top, rc->right - rc->left, rc->bottom - rc->top,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+      }
+      return 0;
+    }
+
     case WM_DEVICECHANGE:
       if (g_app && (wp == DBT_DEVICEARRIVAL || wp == DBT_DEVICEREMOVECOMPLETE || wp == DBT_DEVNODES_CHANGED)) {
         g_app->on_usb_device_change();
@@ -74,6 +110,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (wp == 'M' || wp == VK_TAB) {
           g_app->ui_visible = true;
           g_app->sidebar_open = !g_app->sidebar_open;
+          g_app->save_settings();
           return 0;
         }
         if (wp == 'H') {
@@ -93,6 +130,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (wp == 'G') {
           g_app->ui_visible = true;
           g_app->spectrum_dock_open = !g_app->spectrum_dock_open;
+          g_app->save_settings();
           if (!g_app->spectrum_dock_open && g_app->status().open && g_app->status().mode == fpvwin::RadioMode::Sweep) {
             g_app->toggle_sweep(false);
           }
@@ -103,15 +141,23 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
           else g_app->start_scan();
           return 0;
         }
+        if (wp == 'R') {
+          g_app->toggle_dvr();
+          return 0;
+        }
+        if (wp == VK_F12) {
+          g_app->take_screenshot();
+          return 0;
+        }
         if (wp >= '1' && wp <= '8') {
           g_app->tune_band_slot(static_cast<int>(wp - '0'));
           return 0;
         }
-        if (wp == VK_OEM_4 || wp == VK_LEFT) {  // '[' or Left
+        if (wp == VK_OEM_4 || wp == VK_LEFT) {
           g_app->step_channel(-1);
           return 0;
         }
-        if (wp == VK_OEM_6 || wp == VK_RIGHT) {  // ']' or Right
+        if (wp == VK_OEM_6 || wp == VK_RIGHT) {
           g_app->step_channel(+1);
           return 0;
         }
@@ -122,11 +168,14 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       } else if (g_app && wp == VK_F11) {
         set_fullscreen(!g_fullscreen);
         return 0;
+      } else if (g_app && wp == VK_F12) {
+        g_app->take_screenshot();
+        return 0;
       }
       break;
 
     case WM_SYSKEYDOWN:
-      if (wp == VK_RETURN && (lp & (1 << 29))) {  // Alt+Enter
+      if (wp == VK_RETURN && (lp & (1 << 29))) {
         set_fullscreen(!g_fullscreen);
         return 0;
       }
@@ -146,28 +195,12 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-void load_windows_ui_font() {
-  ImGuiIO &io = ImGui::GetIO();
-  const char *candidates[] = {
-      "C:\\Windows\\Fonts\\segoeui.ttf",
-      "C:\\Windows\\Fonts\\arial.ttf",
-  };
-  static const ImWchar ranges[] = {0x0020, 0x00FF, 0x2013, 0x2022, 0};  // Latin-1 + German Umlauts + en-dash/bullet
-  for (const char *path : candidates) {
-    if (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) {
-      io.Fonts->AddFontFromFileTTF(path, 16.5f, nullptr, ranges);
-      return;
-    }
-  }
-  io.Fonts->AddFontDefault();
-}
-
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
   SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+  timeBeginPeriod(1);
 
-  // Parse optional CLI flags (--testcard, --fullscreen, --smoke-exit)
   bool arg_testcard = false;
   bool arg_fullscreen = false;
   bool arg_smoke = false;
@@ -182,27 +215,51 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
     if (argv) LocalFree(argv);
   }
 
+  // Pre-load window placement settings before creating the window
+  fpvwin::Settings pre;
+  pre.load();
+  g_win_w = std::clamp(pre.win_w, 800, 4096);
+  g_win_h = std::clamp(pre.win_h, 520, 2160);
+
+  HICON app_icon = LoadIconW(hinst, L"IDI_APP_ICON");
   WNDCLASSEXW wc{};
   wc.cbSize = sizeof(wc);
   wc.style = CS_CLASSDC | CS_DBLCLKS;
   wc.lpfnWndProc = wnd_proc;
   wc.hInstance = hinst;
+  wc.hIcon = app_icon;
+  wc.hIconSm = app_icon;
   wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
   wc.lpszClassName = L"FpvForWindowsClass";
   RegisterClassExW(&wc);
 
   RECT r{0, 0, g_win_w, g_win_h};
   AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
+  int wx = CW_USEDEFAULT, wy = CW_USEDEFAULT;
+  if (pre.win_x != -1 && pre.win_y != -1) {
+    const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    const int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    const int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    const int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    if (pre.win_x >= vx - 100 && pre.win_x < vx + vw - 100 && pre.win_y >= vy - 50 && pre.win_y < vy + vh - 100) {
+      wx = pre.win_x;
+      wy = pre.win_y;
+    }
+  }
+
   g_hwnd = CreateWindowExW(0, wc.lpszClassName, L"FPV for Windows — 5.8 GHz Analog FPV SDR",
-                           WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top,
+                           WS_OVERLAPPEDWINDOW, wx, wy, r.right - r.left, r.bottom - r.top,
                            nullptr, nullptr, hinst, nullptr);
-  if (!g_hwnd) return 1;
+  if (!g_hwnd) {
+    timeEndPeriod(1);
+    return 1;
+  }
 
-  // Enable Windows 10/11 dark title bar
   BOOL dark = TRUE;
-  DwmSetWindowAttribute(g_hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof(dark));
+  DwmSetWindowAttribute(g_hwnd, 20, &dark, sizeof(dark));
 
-  // Register for USB device interface hotplug notifications
+  g_dpi_scale = std::clamp(static_cast<float>(GetDpiForWindow(g_hwnd)) / 96.0f, 0.75f, 3.0f);
+
   static const GUID kGuidDevInterfaceUsbDevice = {
       0xA5DCBF10, 0x6530, 0x11D2, {0x90, 0x1F, 0x00, 0xC0, 0x4F, 0xB9, 0x51, 0xED}};
   DEV_BROADCAST_DEVICEINTERFACE_W dbi{};
@@ -217,24 +274,26 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
 
   if (!app.init(g_hwnd, g_win_w, g_win_h)) {
     MessageBoxW(g_hwnd, L"Direct3D 11 konnte nicht initialisiert werden.", L"FPV for Windows", MB_ICONERROR);
+    timeEndPeriod(1);
     return 1;
   }
 
   IMGUI_CHECKVERSION();
   ImGui::CreateContext();
   ImGuiIO &io = ImGui::GetIO();
-  io.IniFilename = nullptr;  // managed by our own settings.ini
+  io.IniFilename = nullptr;
   io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
-  load_windows_ui_font();
+  rebuild_ui_font(g_dpi_scale);
 
   fpvwin::Ui ui;
-  ui.apply_theme();
+  g_ui = &ui;
+  ui.apply_theme(g_dpi_scale);
 
   ImGui_ImplWin32_Init(g_hwnd);
   ImGui_ImplDX11_Init(app.renderer().device(), app.renderer().context());
 
   if (arg_testcard) app.set_test_card(true);
-  ShowWindow(g_hwnd, show_cmd);
+  ShowWindow(g_hwnd, (!arg_smoke && pre.win_maximized) ? SW_SHOWMAXIMIZED : show_cmd);
   UpdateWindow(g_hwnd);
   if (arg_fullscreen) set_fullscreen(true);
 
@@ -254,6 +313,14 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
       continue;
     }
 
+    if (g_dpi_dirty) {
+      g_dpi_dirty = false;
+      rebuild_ui_font(g_dpi_scale);
+      ui.apply_theme(g_dpi_scale);
+      ImGui_ImplDX11_InvalidateDeviceObjects();
+      ImGui_ImplDX11_CreateDeviceObjects();
+    }
+
     if (!app.settings().vsync) {
       app.renderer().wait_frame_latency();
     }
@@ -266,7 +333,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
     ImGui_ImplWin32_NewFrame();
     ImGui::NewFrame();
 
-    ui.draw(app, g_win_w, g_win_h);
+    ui.draw(app, g_hwnd, g_win_w, g_win_h);
 
     ImGui::Render();
     ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
@@ -276,14 +343,31 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
     if (arg_smoke && frames_drawn >= 5) break;
   }
 
+  // Save window placement & size on clean exit (unless smoke test)
+  if (!arg_smoke && !g_fullscreen) {
+    WINDOWPLACEMENT wp{sizeof(WINDOWPLACEMENT)};
+    if (GetWindowPlacement(g_hwnd, &wp)) {
+      app.settings().win_maximized = (wp.showCmd == SW_SHOWMAXIMIZED);
+      app.settings().win_x = wp.rcNormalPosition.left;
+      app.settings().win_y = wp.rcNormalPosition.top;
+      RECT rc{};
+      if (GetClientRect(g_hwnd, &rc) && wp.showCmd != SW_SHOWMAXIMIZED) {
+        app.settings().win_w = std::max(800, static_cast<int>(rc.right - rc.left));
+        app.settings().win_h = std::max(520, static_cast<int>(rc.bottom - rc.top));
+      }
+    }
+  }
+
   ImGui_ImplDX11_Shutdown();
   ImGui_ImplWin32_Shutdown();
   ImGui::DestroyContext();
 
   if (hdevnotify) UnregisterDeviceNotification(hdevnotify);
   app.shutdown();
+  g_ui = nullptr;
   g_app = nullptr;
   DestroyWindow(g_hwnd);
   UnregisterClassW(wc.lpszClassName, hinst);
+  timeEndPeriod(1);
   return 0;
 }

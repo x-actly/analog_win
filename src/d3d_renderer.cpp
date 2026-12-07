@@ -22,10 +22,17 @@ double steady_now_s() {
 }
 
 struct alignas(16) QuadConstants {
-  float rect[4];     // NDC x0, y0, x1, y1 (left, bottom, right, top)
-  float tex_size[2]; // width, height
-  float gain;        // brightness multiplier
-  float bicubic;     // 1.0 = Catmull-Rom bicubic, 0.0 = bilinear
+  float rect[4];      // NDC x0, y0, x1, y1 (left, bottom, right, top)
+  float tex_size[2];  // width, height
+  float gain;         // brightness multiplier
+  float bicubic;      // 1.0 = Catmull-Rom bicubic, 0.0 = bilinear
+  float contrast;     // 0.5 .. 1.8
+  float saturation;   // 0.0 .. 2.0
+  float inv_gamma;    // 1.0 / gamma
+  float sharpen;      // 0.0 .. 1.0
+  float overscan;     // 0.0 .. 0.08
+  float alpha;        // 0.0 .. 1.0 (for smooth cross-fade)
+  float pad[2];
 };
 
 const char *kShaderSrc = R"hlsl(
@@ -34,6 +41,13 @@ cbuffer QuadCB : register(b0) {
   float2 u_size;
   float  u_gain;
   float  u_bicubic;
+  float  u_contrast;
+  float  u_saturation;
+  float  u_inv_gamma;
+  float  u_sharpen;
+  float  u_overscan;
+  float  u_alpha;
+  float2 u_pad;
 };
 
 struct VSOut {
@@ -45,14 +59,13 @@ VSOut VSMain(uint id : SV_VertexID) {
   float2 p = float2((id == 1 || id == 3) ? 1.0 : 0.0, (id == 2 || id == 3) ? 1.0 : 0.0);
   VSOut o;
   o.pos = float4(lerp(u_rect.x, u_rect.z, p.x), lerp(u_rect.w, u_rect.y, p.y), 0.0, 1.0);
-  o.uv = p;
+  o.uv = lerp(u_overscan, 1.0 - u_overscan, p);
   return o;
 }
 
 Texture2D    g_tex : register(t0);
 SamplerState g_smp : register(s0);
 
-// 4-tap Catmull-Rom weight helper
 float4 cubic_weights(float f) {
   float f2 = f * f;
   float f3 = f2 * f;
@@ -85,10 +98,64 @@ float4 sample_bicubic(float2 uv) {
 }
 
 float4 PSMain(VSOut i) : SV_Target {
-  float4 c = (u_bicubic > 0.5) ? sample_bicubic(i.uv) : g_tex.Sample(g_smp, i.uv);
-  return float4(saturate(c.rgb * u_gain), 1.0);
+  float3 rgb = ((u_bicubic > 0.5) ? sample_bicubic(i.uv) : g_tex.Sample(g_smp, i.uv)).rgb;
+
+  // Lightweight 5-tap unsharp / CAS-style sharpening
+  if (u_sharpen > 0.001) {
+    float2 inv = 1.0 / u_size;
+    float3 n = g_tex.SampleLevel(g_smp, i.uv + float2(0.0, -inv.y), 0).rgb;
+    float3 s = g_tex.SampleLevel(g_smp, i.uv + float2(0.0,  inv.y), 0).rgb;
+    float3 w = g_tex.SampleLevel(g_smp, i.uv + float2(-inv.x, 0.0), 0).rgb;
+    float3 e = g_tex.SampleLevel(g_smp, i.uv + float2( inv.x, 0.0), 0).rgb;
+    float3 blur = 0.25 * (n + s + w + e);
+    rgb = saturate(rgb + (rgb - blur) * (u_sharpen * 1.35));
+  }
+
+  // Contrast around 0.5 midpoint
+  rgb = (rgb - 0.5) * u_contrast + 0.5;
+  // Brightness gain
+  rgb = saturate(rgb * u_gain);
+  // Saturation (Rec.709 luma)
+  float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
+  rgb = saturate(lerp(float3(luma, luma, luma), rgb, u_saturation));
+  // Gamma curve
+  if (abs(u_inv_gamma - 1.0) > 0.002) {
+    rgb = pow(max(rgb, 1e-5), u_inv_gamma);
+  }
+  return float4(saturate(rgb), u_alpha);
 }
 )hlsl";
+
+// Thermal / SDR Amber-Magenta-White colormap for waterfall (0..1 -> ABGR uint32)
+uint32_t waterfall_color(float t) {
+  t = std::clamp(t, 0.0f, 1.0f);
+  float r = 0.0f, g = 0.0f, b = 0.0f;
+  if (t < 0.25f) {
+    const float u = t / 0.25f;
+    r = 0.05f + 0.08f * u;
+    g = 0.06f + 0.08f * u;
+    b = 0.09f + 0.26f * u;
+  } else if (t < 0.55f) {
+    const float u = (t - 0.25f) / 0.30f;
+    r = 0.13f + 0.67f * u;
+    g = 0.14f + 0.22f * u;
+    b = 0.35f + 0.10f * (1.0f - u);
+  } else if (t < 0.82f) {
+    const float u = (t - 0.55f) / 0.27f;
+    r = 0.80f + 0.18f * u;
+    g = 0.36f + 0.44f * u;
+    b = 0.25f - 0.15f * u;
+  } else {
+    const float u = (t - 0.82f) / 0.18f;
+    r = 0.98f + 0.02f * u;
+    g = 0.80f + 0.20f * u;
+    b = 0.10f + 0.88f * u;
+  }
+  const uint32_t R = static_cast<uint32_t>(std::clamp(r, 0.0f, 1.0f) * 255.0f);
+  const uint32_t G = static_cast<uint32_t>(std::clamp(g, 0.0f, 1.0f) * 255.0f);
+  const uint32_t B = static_cast<uint32_t>(std::clamp(b, 0.0f, 1.0f) * 255.0f);
+  return 0xFF000000u | (B << 16) | (G << 8) | R;
+}
 
 }  // namespace
 
@@ -102,6 +169,7 @@ bool D3DRenderer::init(HWND hwnd, int width, int height) {
 
   if (!create_swapchain_and_rtv(hwnd, _win_w, _win_h)) return false;
   if (!create_pipeline()) return false;
+  ensure_waterfall_texture(kWfW, kWfH);
   return true;
 }
 
@@ -111,6 +179,8 @@ void D3DRenderer::shutdown() {
     CloseHandle(_waitable);
     _waitable = nullptr;
   }
+  _wf_srv.Reset();
+  _wf_tex.Reset();
   _card_srv.Reset();
   _card_tex.Reset();
   _vid_srv.Reset();
@@ -125,6 +195,28 @@ void D3DRenderer::shutdown() {
   _swap.Reset();
   _ctx.Reset();
   _dev.Reset();
+}
+
+void D3DRenderer::set_full_frame_callback(FullFrameCallback cb) {
+  std::lock_guard<std::mutex> lk(_cb_m);
+  _full_frame_cb = std::move(cb);
+}
+
+bool D3DRenderer::copy_snapshot(std::vector<uint8_t> &out_rgbx, int &out_w, int &out_h) {
+  std::lock_guard<std::mutex> lk(_fm);
+  if (!_cleared && _stage_w > 0 && _stage_h > 0 && !_stage.empty()) {
+    out_rgbx = _stage;
+    out_w = _stage_w;
+    out_h = _stage_h;
+    return true;
+  }
+  if (_card_w > 0 && _card_h > 0 && !_card_px.empty()) {
+    out_rgbx = _card_px;
+    out_w = _card_w;
+    out_h = _card_h;
+    return true;
+  }
+  return false;
 }
 
 void D3DRenderer::update_refresh_hz(HWND hwnd) {
@@ -179,7 +271,6 @@ bool D3DRenderer::create_swapchain_and_rtv(HWND hwnd, int width, int height) {
   Microsoft::WRL::ComPtr<IDXGISwapChain1> sc1;
   hr = factory->CreateSwapChainForHwnd(_dev.Get(), hwnd, &sd, nullptr, nullptr, &sc1);
   if (FAILED(hr)) {
-    // Fallback without tearing/waitable if older GPU driver
     _tearing = false;
     sd.Flags = 0;
     hr = factory->CreateSwapChainForHwnd(_dev.Get(), hwnd, &sd, nullptr, nullptr, &sc1);
@@ -237,7 +328,13 @@ bool D3DRenderer::create_pipeline() {
   if (FAILED(_dev->CreateRasterizerState(&rsd, &_rs))) return false;
 
   D3D11_BLEND_DESC bsd{};
-  bsd.RenderTarget[0].BlendEnable = FALSE;
+  bsd.RenderTarget[0].BlendEnable = TRUE;
+  bsd.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
+  bsd.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+  bsd.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+  bsd.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+  bsd.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ZERO;
+  bsd.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
   bsd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
   if (FAILED(_dev->CreateBlendState(&bsd, &_bs))) return false;
 
@@ -270,38 +367,58 @@ void D3DRenderer::wait_frame_latency() {
 
 void D3DRenderer::post_frame(const kp::Frame &f) {
   if (!f.data || f.width <= 0 || f.height <= 0) return;
-  std::lock_guard<std::mutex> lk(_fm);
-  const size_t total = static_cast<size_t>(f.width) * f.height * 4;
-  const bool size_changed = (f.width != _stage_w || f.height != _stage_h);
-  if (size_changed) {
-    _stage.assign(total, 0);
-    _stage_w = f.width;
-    _stage_h = f.height;
-    _dirty_y0 = 0;
-    _dirty_y1 = f.height;
-  }
-  const int y0 = std::clamp(f.y0, 0, f.height);
-  const int y1 = std::clamp(f.y1 > 0 ? f.y1 : f.height, y0, f.height);
-  if (y1 > y0) {
-    const size_t row_bytes = static_cast<size_t>(f.width) * 4;
-    std::memcpy(_stage.data() + static_cast<size_t>(y0) * row_bytes,
-                f.data + static_cast<size_t>(y0) * row_bytes,
-                static_cast<size_t>(y1 - y0) * row_bytes);
-    if (!_dirty) {
-      _dirty_y0 = y0;
-      _dirty_y1 = y1;
-    } else {
-      _dirty_y0 = std::min(_dirty_y0, y0);
-      _dirty_y1 = std::max(_dirty_y1, y1);
+  bool fire_full = false;
+  std::vector<uint8_t> dvr_copy;
+  int fw = f.width, fh = f.height;
+  {
+    std::lock_guard<std::mutex> lk(_fm);
+    const size_t total = static_cast<size_t>(f.width) * f.height * 4;
+    const bool size_changed = (f.width != _stage_w || f.height != _stage_h);
+    if (size_changed) {
+      _stage.assign(total, 0);
+      _stage_w = f.width;
+      _stage_h = f.height;
+      _dirty_y0 = 0;
+      _dirty_y1 = f.height;
     }
-    _dirty = true;
+    const int y0 = std::clamp(f.y0, 0, f.height);
+    const int y1 = std::clamp(f.y1 > 0 ? f.y1 : f.height, y0, f.height);
+    if (y1 > y0) {
+      const size_t row_bytes = static_cast<size_t>(f.width) * 4;
+      std::memcpy(_stage.data() + static_cast<size_t>(y0) * row_bytes,
+                  f.data + static_cast<size_t>(y0) * row_bytes,
+                  static_cast<size_t>(y1 - y0) * row_bytes);
+      if (!_dirty) {
+        _dirty_y0 = y0;
+        _dirty_y1 = y1;
+      } else {
+        _dirty_y0 = std::min(_dirty_y0, y0);
+        _dirty_y1 = std::max(_dirty_y1, y1);
+      }
+      _dirty = true;
+    }
+    _cleared = false;
+    _last_frame_s = steady_now_s();
+    if (f.times.t_first > 0.0 && f.times.t_last > 0.0) {
+      _cur_t0 = f.times.t_first;
+      _cur_t1 = f.times.t_last;
+      _has_times = true;
+    }
+    if (f.finished()) {
+      std::lock_guard<std::mutex> clk(_cb_m);
+      if (_full_frame_cb) {
+        fire_full = true;
+        dvr_copy = _stage;
+      }
+    }
   }
-  _cleared = false;
-  _last_frame_s = steady_now_s();
-  if (f.times.t_first > 0.0 && f.times.t_last > 0.0) {
-    _cur_t0 = f.times.t_first;
-    _cur_t1 = f.times.t_last;
-    _has_times = true;
+  if (fire_full) {
+    FullFrameCallback cb;
+    {
+      std::lock_guard<std::mutex> clk(_cb_m);
+      cb = _full_frame_cb;
+    }
+    if (cb) cb(dvr_copy.data(), fw, fh);
   }
 }
 
@@ -400,18 +517,58 @@ void D3DRenderer::ensure_card_texture(float aspect, const std::string &label) {
     _card_w = cw;
     _card_h = ch;
     _card_built_label = label;
+    std::lock_guard<std::mutex> lk(_fm);
+    _card_px = std::move(px);
   }
 }
 
-void D3DRenderer::upload_pending() {
+void D3DRenderer::ensure_waterfall_texture(int w, int h) {
+  if (_wf_tex) return;
+  _wf_rgba.assign(static_cast<size_t>(w) * h, 0xFF14100Eu);
+  D3D11_TEXTURE2D_DESC td{};
+  td.Width = static_cast<UINT>(w);
+  td.Height = static_cast<UINT>(h);
+  td.MipLevels = 1;
+  td.ArraySize = 1;
+  td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+  td.SampleDesc.Count = 1;
+  td.Usage = D3D11_USAGE_DEFAULT;
+  td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+  D3D11_SUBRESOURCE_DATA init{};
+  init.pSysMem = _wf_rgba.data();
+  init.SysMemPitch = static_cast<UINT>(w * 4);
+  if (SUCCEEDED(_dev->CreateTexture2D(&td, &init, &_wf_tex))) {
+    _dev->CreateShaderResourceView(_wf_tex.Get(), nullptr, &_wf_srv);
+  }
+}
+
+void D3DRenderer::push_waterfall_row(const float *db_bins, int bin_count, float max_db) {
+  if (!_wf_tex || !db_bins || bin_count <= 0) return;
+  // Scroll existing rows down by 1 (newest at top)
+  std::memmove(_wf_rgba.data() + kWfW, _wf_rgba.data(), static_cast<size_t>(kWfW) * (kWfH - 1) * sizeof(uint32_t));
+  const float inv_max = 1.0f / std::max(10.0f, max_db);
+  for (int x = 0; x < kWfW; ++x) {
+    const int bi = std::clamp((x * bin_count) / kWfW, 0, bin_count - 1);
+    const float v = db_bins[bi];
+    _wf_rgba[x] = std::isnan(v) ? 0xFF161311u : waterfall_color(v * inv_max);
+  }
+  _ctx->UpdateSubresource(_wf_tex.Get(), 0, nullptr, _wf_rgba.data(), static_cast<UINT>(kWfW * 4), 0);
+}
+
+void D3DRenderer::clear_waterfall() {
+  if (!_wf_tex) return;
+  std::fill(_wf_rgba.begin(), _wf_rgba.end(), 0xFF161311u);
+  _ctx->UpdateSubresource(_wf_tex.Get(), 0, nullptr, _wf_rgba.data(), static_cast<UINT>(kWfW * 4), 0);
+}
+
+void D3DRenderer::upload_pending(double hold_timeout_s) {
   std::lock_guard<std::mutex> lk(_fm);
   const double now = steady_now_s();
   if (_cleared) {
     _have_pic = false;
     return;
   }
-  // Expire stale picture after 1.5 s unless held during reopen
-  if (_have_pic && (now - _last_frame_s > 1.5) && (now > _hold_until_s)) {
+  if (_have_pic && (now - _last_frame_s > hold_timeout_s + 0.5) && (now > _hold_until_s)) {
     _have_pic = false;
   }
   if (!_dirty || _stage_w <= 0 || _stage_h <= 0) return;
@@ -453,22 +610,28 @@ D3DRenderer::RectF D3DRenderer::compute_layout(const RectF &win, float aspect, F
 }
 
 void D3DRenderer::draw_quad(ID3D11ShaderResourceView *srv, int tex_w, int tex_h, const RectF &dst,
-                            const D3D11_RECT &scissor, float gain, bool bicubic) {
+                            const D3D11_RECT &scissor, const GradeParams &gp) {
   if (!srv || tex_w <= 0 || tex_h <= 0) return;
   D3D11_MAPPED_SUBRESOURCE mapped{};
   if (SUCCEEDED(_ctx->Map(_cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
     auto *c = static_cast<QuadConstants *>(mapped.pData);
     const float vw = static_cast<float>(_win_w);
     const float vh = static_cast<float>(_win_h);
-    // Convert pixel rect (top-left origin) to NDC (-1..1, bottom-left origin)
     c->rect[0] = (dst.x / vw) * 2.0f - 1.0f;
     c->rect[2] = ((dst.x + dst.w) / vw) * 2.0f - 1.0f;
     c->rect[3] = 1.0f - (dst.y / vh) * 2.0f;
     c->rect[1] = 1.0f - ((dst.y + dst.h) / vh) * 2.0f;
     c->tex_size[0] = static_cast<float>(tex_w);
     c->tex_size[1] = static_cast<float>(tex_h);
-    c->gain = gain;
-    c->bicubic = bicubic ? 1.0f : 0.0f;
+    c->gain = gp.gain;
+    c->bicubic = gp.bicubic ? 1.0f : 0.0f;
+    c->contrast = gp.contrast;
+    c->saturation = gp.saturation;
+    c->inv_gamma = 1.0f / std::max(0.2f, gp.gamma);
+    c->sharpen = gp.sharpen;
+    c->overscan = gp.overscan;
+    c->alpha = gp.alpha;
+    c->pad[0] = c->pad[1] = 0.0f;
     _ctx->Unmap(_cb.Get(), 0);
   }
   _ctx->RSSetScissorRects(1, &scissor);
@@ -480,7 +643,7 @@ void D3DRenderer::draw_quad(ID3D11ShaderResourceView *srv, int tex_w, int tex_h,
 
 void D3DRenderer::begin_frame(const Settings &settings, const CanvasRect &video_rect) {
   if (!_rtv) return;
-  upload_pending();
+  upload_pending(settings.hold_timeout_s);
 
   std::string label;
   double stale_age = 0.0;
@@ -525,44 +688,57 @@ void D3DRenderer::begin_frame(const Settings &settings, const CanvasRect &video_
   ID3D11SamplerState *smps[1] = {_sampler.Get()};
   _ctx->PSSetSamplers(0, 1, smps);
 
-  ID3D11ShaderResourceView *srv = _have_pic ? _vid_srv.Get() : _card_srv.Get();
-  const int tw = _have_pic ? _tex_w : _card_w;
-  const int th = _have_pic ? _tex_h : _card_h;
+  // Smooth fade-out transition when signal stops (between hold_timeout_s and hold_timeout_s + 0.5 s)
+  float pic_alpha = 0.0f;
+  if (_have_pic) {
+    if (stale_age <= settings.hold_timeout_s) pic_alpha = 1.0f;
+    else pic_alpha = static_cast<float>(std::clamp(1.0 - (stale_age - settings.hold_timeout_s) / 0.5, 0.0, 1.0));
+  }
 
-  float gain = settings.brightness_gain();
-  if (_have_pic && stale_age > 0.35) gain *= 0.45f;  // dim stale held picture
+  GradeParams card_gp;
+  card_gp.gain = settings.brightness_gain();
+  card_gp.bicubic = false;
+  card_gp.alpha = 1.0f;
 
-  const bool bicubic = _have_pic;
+  GradeParams vid_gp;
+  vid_gp.gain = settings.brightness_gain() * ((stale_age > 0.45) ? 0.65f : 1.0f);
+  vid_gp.contrast = settings.contrast;
+  vid_gp.saturation = settings.saturation;
+  vid_gp.gamma = settings.gamma;
+  vid_gp.sharpen = settings.sharpen;
+  vid_gp.overscan = settings.overscan;
+  vid_gp.alpha = pic_alpha;
+  vid_gp.bicubic = true;
+
+  auto draw_eye = [&](const RectF &win, const D3D11_RECT &sc) {
+    const RectF dst = compute_layout(win, settings.aspect(), settings.fit,
+                                     settings.goggles ? settings.goggles_scale : settings.scale);
+    if (pic_alpha < 0.999f) {
+      draw_quad(_card_srv.Get(), _card_w, _card_h, dst, sc, card_gp);
+    }
+    if (pic_alpha > 0.001f && _vid_srv) {
+      draw_quad(_vid_srv.Get(), _tex_w, _tex_h, dst, sc, vid_gp);
+    }
+  };
+
   const LONG sc_l = static_cast<LONG>(cx);
   const LONG sc_t = static_cast<LONG>(cy);
   const LONG sc_r = static_cast<LONG>(cx + cw);
   const LONG sc_b = static_cast<LONG>(cy + ch);
 
   if (!settings.goggles) {
-    RectF win{cx, cy, cw, ch};
-    RectF dst = compute_layout(win, settings.aspect(), settings.fit, settings.scale);
-    D3D11_RECT sc{sc_l, sc_t, sc_r, sc_b};
-    draw_quad(srv, tw, th, dst, sc, gain, bicubic);
+    draw_eye(RectF{cx, cy, cw, ch}, D3D11_RECT{sc_l, sc_t, sc_r, sc_b});
   } else {
-    // Side-by-side stereo view inside the active canvas rect
     const float half_w = cw * 0.5f;
     const float shift_px = settings.eye_spacing * Settings::kEyeShiftMax * cw;
     const float ox_px = settings.eye_offset_x * Settings::kEyeOffsetXMax * cw;
     const float oy_px = -settings.eye_offset_y * Settings::kEyeOffsetYMax * ch;
     const LONG mid_x = static_cast<LONG>(cx + half_w);
 
-    RectF lwin{cx + ox_px + shift_px, cy + oy_px, half_w, ch};
-    RectF ldst = compute_layout(lwin, settings.aspect(), settings.fit, settings.goggles_scale);
-    D3D11_RECT lsc{sc_l, sc_t, mid_x, sc_b};
-    draw_quad(srv, tw, th, ldst, lsc, gain, bicubic);
-
-    RectF rwin{cx + half_w + ox_px - shift_px, cy + oy_px, half_w, ch};
-    RectF rdst = compute_layout(rwin, settings.aspect(), settings.fit, settings.goggles_scale);
-    D3D11_RECT rsc{mid_x, sc_t, sc_r, sc_b};
-    draw_quad(srv, tw, th, rdst, rsc, gain, bicubic);
+    draw_eye(RectF{cx + ox_px + shift_px, cy + oy_px, half_w, ch}, D3D11_RECT{sc_l, sc_t, mid_x, sc_b});
+    draw_eye(RectF{cx + half_w + ox_px - shift_px, cy + oy_px, half_w, ch}, D3D11_RECT{mid_x, sc_t, sc_r, sc_b});
   }
 
-  // Record estimated latency (queued + half refresh)
   if (_have_pic && has_t) {
     const double now = steady_now_s();
     const double half_refresh = 0.5 / std::max(_refresh_hz, 30.0);
